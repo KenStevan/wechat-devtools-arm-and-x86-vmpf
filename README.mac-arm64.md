@@ -201,7 +201,7 @@ arm64 引用字符串的标准模式是 `adrp Xn, <页>` + `add Xn, Xn, #低12�
 | `node-frida` 加载失败、`dlopen ... slice is not valid mach-o file` | 仓库内置的是 Windows PE 绑定。启动器会自动重装；若你网络不通 GitHub，挂代理后重跑，或手动：`cd vendor/wmpfdebugger && rm -rf node_modules/frida && HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 npm install frida@^17.3.2` |
 | `[sync] drop CDP message because no miniapp client is connected` 一直刷 | 运行时没连上 9421：确认小程序是**在 bridge 启动后**才打开的；确认 `[scene] ... -> forced 1101` 出现；若 `[scene]` 没出现，用 `scripts/check_scene.js` 复核函数是否被调用、偏移是否仍有效 |
 | `未找到主 WeChatAppEx 进程` | 先启动微信并打开一次任意小程序，让运行时进程存在 |
-| 终端出现 `^[[A` 之类乱码、Ctrl+C 退不干净 | frida 交互式 REPL 把终端切成了 raw 模式。新开一个终端标签页；旧终端盲打 `stty sane` + 回车、再 `reset` + 回车。**日常只用 bridge，不要用 frida CLI 交互** |
+| 终端出现 `^[[A` 之类乱码、Ctrl+C 退不干净 | 旧版启动器退出时未回收 node 子进程、未复位终端所致，新版启动器已内置进程组回收 + `stty sane` + ANSI 复位。若仍有残留乱码（多半是之前用过 `frida` CLI 交互 REPL 留下的 raw 模式），手动 `stty sane` + 回车、再 `reset` + 回车，或开新终端。**日常只用 bridge，不要用 frida CLI 交互** |
 | 微信闪退 | 注入有风险，先保存会话；偏移若因版本不符而打错地方可能崩。重启微信即可恢复 |
 
 ---

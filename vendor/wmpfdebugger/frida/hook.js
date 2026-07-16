@@ -176,7 +176,11 @@ const main = () => {
     if (isArm64Darwin() && config.SceneCheckHookOffset) {
         patchSceneCheck(mainModule.base, config);
     }
-    patchCDPFilter(mainModule.base, config);
+    if (config.CDPFilterHookOffset) {
+        patchCDPFilter(mainModule.base, config);
+    } else {
+        send("[hook] CDPFilter skipped (CDPFilterHookOffset 未配置) —— 用于排查闪退/定位偏移");
+    }
     send("[hook] all patches attached");
 };
 

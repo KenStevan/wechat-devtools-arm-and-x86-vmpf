@@ -75,6 +75,5 @@ if __name__ == "__main__":
     parsed_args = parser.parse_args()
     commons = Commons()
     if not parsed_args.check:
-        generate_banner = load_banner_generator()
-        generate_banner()
+        pass  # banner 已禁用
     main(parsed_args)
