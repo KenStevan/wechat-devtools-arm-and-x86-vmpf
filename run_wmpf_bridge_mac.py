@@ -3,20 +3,25 @@
 Mac 启动器：把仓库自带的 WMPF CDP 桥接（vendor/wmpfdebugger）跑到微信 4.x (arm64) 上，
 实现“小程序 F12”。流程：
   1. 找到主 WeChatAppEx 进程 pid 与运行时版本
-  2. 以 --pid/--version 调起 node bridge（绕过其 Windows 进程枚举）
-  3. bridge 用 frida 注入 arm64 版 hook.js（强制 OnLoadStart 调试 + 放行 CDPFilter type-6）
-  4. 在 Chrome 打开 DevTools 链接查看小程序
+  2. 校验/生成偏移配置（缺失、二进制指纹不匹配或探针失败时自动重扫——scripts/scan_wmpf_offsets_mac.py）
+  3. 以 --pid/--version 调起 node bridge（绕过其 Windows 进程枚举）
+  4. bridge 用 frida 注入 arm64 版 hook.js（强制 OnLoadStart 调试 + 放行 CDPFilter type-6）
+  5. 运行时连上后自动用 Chrome 打开 DevTools 链接（也可 --no-open 手动开）
 
-用法：python3 run_wmpf_bridge_mac.py
+用法：python3 run_wmpf_bridge_mac.py [--scan-only] [--no-open]
 注意：注入有闪退风险，先保存微信会话。Ctrl+C 退出。
 
 零三方依赖：仅用 Python 标准库 + macOS 自带的 ps/node（无需 pip install psutil）。
 """
+import argparse
 import atexit
+import hashlib
+import json
 import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 
@@ -26,9 +31,13 @@ DEBUG_PORT = 9421
 CDP_PORT = 62000
 DEFAULT_VERSION = 13080712  # MacWechat 3.8.7；若解析失败用此值
 
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import scan_wmpf_offsets_mac as scanner  # noqa: E402 零三方依赖的静态扫描器
+
 # node 子进程句柄与清理幂等标记（atexit / signal / finally 三条退出路径共享同一份状态）。
 _proc = None
 _cleaned = False
+_devtools_opened = False
 
 
 def find_main_wechat_appex():
@@ -82,6 +91,157 @@ def parse_runtime_version(cmdline):
     return DEFAULT_VERSION
 
 
+def framework_path_from_cmdline(cmdline):
+    """从主进程命令行推断 WeChatAppEx Framework 二进制路径。"""
+    m = re.search(r"^(.*?WeChatAppEx\.app)/Contents/MacOS/", cmdline or "")
+    if not m:
+        return None
+    fw = (f"{m.group(1)}/Contents/Frameworks/WeChatAppEx Framework.framework/"
+          f"Versions/C/WeChatAppEx Framework")
+    return fw if os.path.isfile(fw) else None
+
+
+def binary_md5(framework_path):
+    """arm64 切片的 md5——微信热更新二进制但版本号不变时，靠它发现配置失效。"""
+    with open(framework_path, "rb") as fh:
+        data = fh.read()
+    sl, _ = scanner.parse_arm64_slice(data)
+    return hashlib.md5(sl).hexdigest()
+
+
+def probe_config_offsets(framework_path, cfg):
+    """探针：校验配置偏移在当前二进制上是否仍解码为预期指令形态。
+
+    SceneCheckHookOffset 处必须是 cmp wN,#0x44d；LoadStartHookOffset 附近
+    必须有 sub sp/stp 序言。能解码不代表语义正确，但热更新错位几乎必然失败。
+    返回 (ok, 原因)。
+    """
+    try:
+        with open(framework_path, "rb") as fh:
+            data = fh.read()
+        sl, _ = scanner.parse_arm64_slice(data)
+        sections = scanner.parse_sections(sl)
+        text = scanner.section(sections, "__TEXT", "__text")
+        code = sl[text[4]:text[4] + text[3]]
+        tbase = text[2]
+
+        def inst_at(v):
+            off = int(v, 16) if isinstance(v, str) else v
+            off -= tbase
+            if not (0 <= off < len(code) - 4):
+                return None
+            return struct.unpack_from("<I", code, off)[0]
+
+        scene_inst = inst_at(cfg.get("SceneCheckHookOffset", 0))
+        if scene_inst is None or scanner.is_cmp_w_imm(scene_inst, 0x44D) is None:
+            return False, "SceneCheckHookOffset 处不是 cmp wN,#0x44d"
+
+        load = int(cfg.get("LoadStartHookOffset", "0"), 16)
+        prologue_ok = False
+        for k in range(0, 8):
+            inst = inst_at(load + 4 * k)
+            if inst is None:
+                break
+            if scanner.decode_sub_sp_imm(inst) is not None or scanner.is_stp_sp_based(inst):
+                prologue_ok = True
+                break
+        if not prologue_ok:
+            return False, "LoadStartHookOffset 附近无 sub sp/stp 序言"
+        return True, ""
+    except (OSError, RuntimeError, ValueError, struct.error) as exc:
+        return False, f"探针读取失败: {exc}"
+
+
+def ensure_address_config(version, framework_path):
+    """三层兜底，确保 addresses.<version>.json 对当前二进制有效。
+
+    1) 配置存在且 BinaryMd5 与当前 arm64 切片一致 → 直接用（最快路径）。
+    2) 配置存在但 md5 缺失/不匹配 → 探针校验旧偏移；失败则重扫。
+    3) 配置缺失 → 自动扫描生成。
+    返回配置路径；失败返回 None。
+    """
+    cfg_path = os.path.join(VENDOR, "frida", "config", f"addresses.{version}.json")
+    cfg = None
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            cfg = None
+
+    if cfg is not None and framework_path and os.path.isfile(framework_path):
+        recorded = cfg.get("BinaryMd5")
+        if recorded:
+            try:
+                current = binary_md5(framework_path)
+            except (OSError, RuntimeError) as exc:
+                print(f"[!] 无法读取二进制指纹：{exc}")
+                current = None
+            if current and recorded == current:
+                print(f"[+] 偏移配置与当前二进制指纹一致（md5 {current[:12]}…）")
+                return cfg_path
+            if current:
+                print(f"[!] 检测到微信二进制已变化（配置指纹 {str(recorded)[:12]}… ≠ "
+                      f"当前 {current[:12]}…），版本号未变但偏移大概率失效，自动重扫。")
+                return _rescan(version, framework_path, cfg_path, cfg)
+        # 老配置无指纹：探针校验
+        ok, reason = probe_config_offsets(framework_path, cfg)
+        if ok:
+            print("[+] 旧配置探针通过（偏移在当前二进制上仍为预期指令形态）")
+            return cfg_path
+        print(f"[!] 旧配置探针失败：{reason}，自动重扫。")
+        return _rescan(version, framework_path, cfg_path, cfg)
+
+    if cfg is not None and not framework_path:
+        # 找不到二进制就无法校验，退回直接使用
+        print("[!] 未定位到 Framework 二进制，跳过校验直接使用现有配置。")
+        return cfg_path
+
+    print(f"[-] 缺少 arm64 配置 {cfg_path}，自动扫描定位偏移…")
+    return _rescan(version, framework_path, cfg_path, None)
+
+
+def _rescan(version, framework_path, cfg_path, old_cfg):
+    fw = framework_path or scanner.find_framework_from_running_process() \
+        or next((p for p in scanner.DEFAULT_FRAMEWORKS if os.path.isfile(p)), None)
+    if not fw:
+        print("[-] 找不到 WeChatAppEx Framework 二进制，无法自动重扫。\n"
+              "    请手动执行：python3 scripts/scan_wmpf_offsets_mac.py --framework <路径>")
+        return None
+    try:
+        new_cfg = scanner.scan(fw, version)
+    except RuntimeError as exc:
+        print(f"[-] 自动扫描失败：{exc}\n"
+              f"    请按 README.mac-arm64.md 第 6 节手工逆向，或\n"
+              f"    先跑 scripts/check_scene.js 复核现有偏移。")
+        return None
+    if old_cfg is not None:
+        changed = [k for k in ("LoadStartHookOffset", "SceneCheckHookOffset",
+                               "CDPFilterHookOffset", "BinaryMd5")
+                   if old_cfg.get(k) != new_cfg.get(k)]
+        offset_keys = [k for k in changed if k != "BinaryMd5"]
+        if not offset_keys:
+            if "BinaryMd5" in changed:
+                # 二进制变了但偏移没挪：更新指纹，下次走快速路径。
+                print("[+] 重扫结果偏移不变，仅刷新二进制指纹。")
+            else:
+                print("[+] 重扫结果与旧配置完全一致，无需更新。")
+                return cfg_path
+        else:
+            print(f"[+] 偏移已更新：{', '.join(offset_keys)}")
+        bak = cfg_path + ".bak"
+        try:
+            os.replace(cfg_path, bak)
+            print(f"    旧配置备份到 {bak}")
+        except OSError:
+            pass
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        json.dump(new_cfg, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    print(f"[+] 新配置已写入 {cfg_path}")
+    return cfg_path
+
+
 def port_in_use(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.2)
@@ -126,6 +286,33 @@ def shutil_which(name):
         if os.path.isfile(p):
             return p
     return None
+
+
+def find_chromium_browser():
+    """优先 Chrome，其次常见 Chromium 系浏览器；返回传给 `open -a` 的应用名。"""
+    for app in ("Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"):
+        if os.path.isdir(f"/Applications/{app}.app"):
+            return app
+    return None
+
+
+def open_devtools(url):
+    """用 Chromium 系浏览器打开 devtools:// 链接。
+
+    Chrome 地址栏手输 devtools:// 会被直接吞掉（不导航），这是“打不开
+    inspector.html”最常见的原因；经系统 `open` 传入则可以正常打开。
+    """
+    app = find_chromium_browser()
+    try:
+        if app:
+            subprocess.run(["open", "-a", app, url], check=False)
+            print(f"[+] 已用 {app} 打开 DevTools：{url}")
+        else:
+            subprocess.run(["open", url], check=False)
+            print(f"[!] 未找到 Chrome/Edge/Chromium，已交给默认浏览器（Safari 不支持\n"
+                  f"    devtools://，请安装任一 Chromium 系浏览器后重试）。链接：\n    {url}")
+    except OSError:
+        print(f"[-] 自动打开失败，请手动访问：{url}")
 
 
 def cleanup(signum=None, frame=None):
@@ -196,28 +383,85 @@ def install_signal_handlers():
             pass
 
 
-def run_bridge():
-    """逐行转发 node 输出，直到 node 退出或用户 Ctrl+C。"""
+def run_bridge(auto_open):
+    """逐行转发 node 输出，直到 node 退出或用户 Ctrl+C。
+
+    同时做三件轻量增强：
+    - 运行时首次连上 9421 时自动打开 DevTools（此时打开页面才有内容，过早打开是空白页）；
+    - 识别常见的“需要用户动作”日志，给出下一步提示；
+    - bridge 早退时按已见日志给出诊断（注入失败/偏移失效/运行时未连）。
+    """
+    global _devtools_opened
+    devtools_url = f"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{CDP_PORT}"
+    saw_script_loaded = False
+    saw_scene = False
+    saw_miniapp = False
+    interrupted = False
     try:
         for line in iter(_proc.stdout.readline, ""):
             if not line:
                 break
             sys.stdout.write(line)  # 保留原始字节（含 \n），不 rstrip，避免截断进度/回车行
             sys.stdout.flush()       # 每行 flush，杜绝缓冲造成的“Ctrl+C 后还在打日志”错觉
+            stripped = line.strip()
+            if "script loaded" in stripped:
+                saw_script_loaded = True
+            elif "devtools connect-check" in stripped:
+                saw_scene = True
+            elif "miniapp client connected" in stripped:
+                saw_miniapp = True
+                if auto_open and not _devtools_opened:
+                    _devtools_opened = True
+                    open_devtools(devtools_url)
+            elif "reset stale DevTools session" in stripped:
+                print("[提示] 运行时断开过久，DevTools 会话已被重置——请在浏览器里刷新\n"
+                      "       DevTools 页面（Cmd+R），再重新打开小程序即可继续调试。")
             if _proc.poll() is not None:
                 # node 已退出，把残余日志（往往含崩溃原因）排干。
                 for rest in iter(_proc.stdout.readline, ""):
                     sys.stdout.write(rest)
                 break
     except KeyboardInterrupt:
+        interrupted = True
         sys.stdout.write("\n[!] 收到 Ctrl+C，正在停止 bridge ...\n")
         sys.stdout.flush()
     finally:
         cleanup()
+        if not interrupted:
+            _diagnose_early_exit(saw_script_loaded, saw_scene, saw_miniapp, devtools_url)
+        else:
+            print(f"[提示] DevTools 链接（下次自动打开）：\n"
+                  f"       devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{CDP_PORT}")
+
+
+def _diagnose_early_exit(saw_script_loaded, saw_scene, saw_miniapp, devtools_url):
+    """bridge 非正常结束时按已见日志收敛原因，只给与现状相关的提示。"""
+    if not saw_script_loaded:
+        print("\n[诊断] frida 脚本未加载成功，常见原因：\n"
+              "       1) SIP 未关闭（csrutil status 应为 disabled，frida 需要 task_for_pid）；\n"
+              "       2) 微信刚更新/重启过，pid 已变——重跑本启动器即可；\n"
+              "       3) 偏移与当前二进制不符——用 --scan-only 重新校验/扫描。")
+    elif not saw_scene:
+        print("\n[诊断] hook 已注入但打开小程序时未见 [scene] 判定命中，偏移可能失效：\n"
+              "       python3 run_wmpf_bridge_mac.py --scan-only   # 重扫偏移\n"
+              "       或用 frida -q -p <pid> -l scripts/check_scene.js 手工复核。")
+    elif not saw_miniapp:
+        print("\n[诊断] 场景已强制 1101 但运行时未连上 9421。请确认是在 bridge 启动后\n"
+              "       才打开的小程序，且 9421 端口未被占用；然后重开一次小程序。")
+    else:
+        print("\n[提示] DevTools 链接（如未自动打开）：")
+        print(f"       {devtools_url}")
 
 
 def main():
     global _proc
+
+    ap = argparse.ArgumentParser(description="微信 4.x macOS arm64 小程序 F12 启动器")
+    ap.add_argument("--scan-only", action="store_true",
+                    help="只做偏移扫描/校验，不启动 bridge")
+    ap.add_argument("--no-open", action="store_true",
+                    help="运行时连上后不自动打开浏览器 DevTools")
+    args = ap.parse_args()
 
     pid, cmdline = find_main_wechat_appex()
     if not pid:
@@ -225,11 +469,12 @@ def main():
         return 1
     version = parse_runtime_version(cmdline)
     print(f"[+] 主 WeChatAppEx pid={pid}  运行时版本={version}")
+    framework = framework_path_from_cmdline(cmdline)
 
-    cfg = os.path.join(VENDOR, "frida", "config", f"addresses.{version}.json")
-    if not os.path.isfile(cfg):
-        print(f"[-] 缺少 arm64 配置 {cfg}。当前仅内置 13080712；其它版本需重新逆向。")
+    if not ensure_address_config(version, framework):
         return 1
+    if args.scan_only:
+        return 0
 
     if shutil_which("node") is None:
         print("[-] 未找到 node，请先安装 Node.js。")
@@ -250,9 +495,11 @@ def main():
         "--version", str(version),
         "--debug-main", "--debug-frida",
     ]
+    devtools_url = f"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{CDP_PORT}"
     print(f"[+] 启动 bridge: {' '.join(cmd)}\n    cwd={VENDOR}")
-    print(f"[+] 启动后请在微信里打开一个小程序；然后用 Chrome 打开：")
-    print(f"    devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{CDP_PORT}\n")
+    print(f"[+] 启动后请在微信里打开一个小程序；运行时连上后会自动打开 DevTools，")
+    print(f"    或手动用 Chrome 访问（注意：地址栏直接粘贴 devtools:// 会被 Chrome 吞掉，")
+    print(f"    建议收藏本链接或依赖自动打开）：\n    {devtools_url}\n")
 
     # node 独立成新 session（PID==PGID==SID）：Ctrl+C 的 SIGINT 只发给 Python 前台进程组，
     # 不再同时打断 node，由 cleanup() 统一回收整个进程组。stdin 显式切断，杜绝子库误读终端。
@@ -267,7 +514,7 @@ def main():
     )
     install_signal_handlers()
     atexit.register(cleanup)
-    run_bridge()
+    run_bridge(auto_open=not args.no_open)
     return 0
 
 

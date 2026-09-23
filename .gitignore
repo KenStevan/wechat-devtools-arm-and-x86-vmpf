@@ -17,3 +17,7 @@ htmlcov/
 *.err
 WeChatWin_*.exe
 test/
+# 工具产物与本地备份
+.v2c/
+.video_agent/
+*.bak

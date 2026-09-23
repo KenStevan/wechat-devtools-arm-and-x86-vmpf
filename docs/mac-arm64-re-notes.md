@@ -133,3 +133,16 @@ CDPFilter type-6，再由 node 端把 chromeDevtools 消息代理给 Chrome DevT
 4. CDPFilter 偏移 `0x8433e98` 与 type-6 改写（`[ptr]+8`）需确认 arm64 下字段偏移一致。
 5. DevTools 端：Chrome 打开 `devtools://devtools/bundled/inspector.html?ws=127.0.0.1:62000`。
 
+
+## 2026-09-23 补充：热更新错位实证与自动化
+
+- 实证：8 月 31 日微信热更新替换了 Framework 二进制（切片 md5 `282e2cc9…`），但运行时
+  版本号仍是 `0x13080712` —— 7 月 17 日逆向的偏移（LoadStart=0x4F744C4 /
+  SceneCheck=0x8444C04）静默失效，按版本找配置的机制无法发现。当前二进制：
+  LoadStart=`0x571FFAC`、SceneCheck=`0x92F4D94`（w9）、连接函数=`0x92F4D60`、
+  CDPFilter=`0x92F14DC`（未启用）。
+- 上文全部手工方法（锚点 → adrp+add xref → 序言回溯 → BL 链闭合）已固化为
+  `scripts/scan_wmpf_offsets_mac.py`（零依赖）；启动器按 md5 指纹 + 指令形态探针
+  自动触发重扫。详见 README.mac-arm64.md 第 6.8 节。
+- 踩坑记录：arm64 `adrp` 的 immlo 位于指令位 [30:29]（Rd 之前）；若误取最低 2 位
+  （Rd 的低位），得到"差一个页"的假地址，可能恰好落进别的字符串造成假命中。

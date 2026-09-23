@@ -1,12 +1,19 @@
 {
-    "Version": 13080712,
-    "Arch": "arm64",
-    "Platform": "darwin",
-    "ModuleName": "WeChatAppEx Framework",
-    "LoadStartHookOffset": "0x4F744C4",
-    "CDPFilterHookOffset": null,
-    "SceneCheckHookOffset": "0x8444C04",
-    "SceneBaseOffset": 64,
-    "SceneOffsets": [1480, 1416, 456],
-    "_note": "arm64 offsets for WeChat 4.1.11 / MacWechat 3.8.7 (0x13080712)。2026-07-17 重新逆向：微信从 4.1.10 升级到 4.1.11 后 Framework 重新编译，4.1.10 原偏移（LoadStart=0x4F6CF04, CDPFilter=0x8433E98, SceneCheck=0x84376A4）全部失效。定位方法（README 第6节）：lipo -thin arm64 后 __TEXT vmaddr=0（文件偏移=配置偏移），用自写 adrp+add 交叉引用扫描——LoadStart 由 demangled 签名串(0x940f954)的 xref 回溯到 SUB SP+STP×4 序言；SceneCheck 由 ws://localhost:9421(0x96ab085) xref 定位连接函数、其内唯一 cmp w9,#0x44d；CDPFilter 由 SendToClientFilter(0x96aaf63)+devtools_message_filter_applet_webview.cc(0x96aaf16) 双锚点定位 STP 序言入口。"
+  "Version": 13080712,
+  "Arch": "arm64",
+  "Platform": "darwin",
+  "ModuleName": "WeChatAppEx Framework",
+  "LoadStartHookOffset": "0x571ffac",
+  "SceneCheckHookOffset": "0x92f4d94",
+  "SceneCheckRegister": 9,
+  "ConnectFuncOffset": "0x92f4d60",
+  "CDPFilterHookOffset": null,
+  "SceneBaseOffset": 64,
+  "SceneOffsets": [
+    1480,
+    1416,
+    456
+  ],
+  "BinaryMd5": "282e2cc92b4af3a3ac3c4ce610a50682",
+  "_note": "由 scripts/scan_wmpf_offsets_mac.py 自动生成。LoadStart 由签名串 xref 回溯序言;SceneCheck 为连接函数内 cmp w9,#0x44d;CDPFilter 找到 0x92f14dc 但默认不启用(历史上 arm64 上不需要,启用需 --enable-cdpfilter)。若 hook 无效请先跑 scripts/check_scene.js 复核。"
 }

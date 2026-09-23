@@ -1,6 +1,6 @@
 # Zhong WeChat Miniapp F12 Enabler
 
-[中文说明](README.zh-CN.md) | [macOS arm64 适配说明](README.mac-arm64.md)
+[中文说明](README.zh-CN.md) | [macOS arm64 适配说明](README.mac-arm64.md) | [偏移自动定位脚本详解](docs/auto-offset-scanner.md)
 
 > **声明**：本仓库的 macOS arm64 适配是对 [netz888/zhong-wechat-wmpf-debugger](https://github.com/netz888/zhong-wechat-wmpf-debugger) 的二次开发，特别感谢原作者 **[@netz888（钟少大王）](https://github.com/netz888)**。
 

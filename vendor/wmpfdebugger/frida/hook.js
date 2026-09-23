@@ -138,15 +138,17 @@ const patchOnLoadStart = (base, config) => {
 };
 
 const patchSceneCheck = (base, config) => {
-    // arm64：连接函数(0x8437670，由 OnLoadStart 调用)内的场景判定：
+    // arm64：连接函数(由 OnLoadStart 调用)内的场景判定：
     //   cmp w9, #0x44d   (0x44d = 1101 调试场景)
     //   b.eq <连接分支>  (该分支构建 ws://localhost:9421 并连接)
-    // 在 cmp 执行前把 x9 强制为 0x44d，使判定恒真 → 运行时连到桥接 9421。
+    // 在 cmp 执行前把寄存器强制为 0x44d，使判定恒真 → 运行时连到桥接 9421。
     // 不再依赖 Windows 的 SceneOffsets 指针链（在 arm64 上不对）。
+    // 寄存器编号由扫描器写入 SceneCheckRegister（旧配置缺省为 w9）。
+    const sceneReg = typeof config.SceneCheckRegister === "number" ? config.SceneCheckRegister : 9;
     Interceptor.attach(base.add(config.SceneCheckHookOffset), {
         onEnter(args) {
-            const orig = this.context.x9.toUInt32();
-            this.context.x9 = ptr(0x44d);
+            const orig = this.context["x" + sceneReg].toUInt32();
+            this.context["x" + sceneReg] = ptr(0x44d);
             send("[scene] devtools connect-check: orig scene=" + orig + " -> forced 1101");
         },
     });
